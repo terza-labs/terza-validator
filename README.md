@@ -45,7 +45,7 @@ resolved, checked for public IPs and pinned per request; redirects and environme
 proxies are not used. Each probe has a 60-second deadline (hard probes 120 seconds),
 so occasionally slow reasoning responses are not counted as failures.
 
-**Model-substitution checks.** About 40 hard probes per offer per day (large
+**Model-substitution checks.** About 10 hard probes per offer per day (large
 multiplication, modular exponentiation, letter counting, string reversal, date
 differences, k-th smallest, base 7, multi-step state chains, Caesar decoding) are
 mixed into normal rounds. They are graded exactly, tracked per hotkey and model for
@@ -61,15 +61,14 @@ from miners. Changing a profile requires a `VERSION` bump.
 **Image, speech, transcription and video offers** are bought like any other request:
 a 1024×1024 image, a one-sentence speech clip, the transcription of a one-second tone,
 or a 5-second video at the cheapest quoted resolution. Images, speech and transcription
-are probed about 6 times a day, video twice a day; a probe passes when the gateway
+are probed about 3-4 times a day, video about once a day; a probe passes when the gateway
 returns conforming output. They then pass the same gates and compete on price within
-each model group. With at least 3 probes in 3 days, the latest within 12 hours (36 for
-video).
+each model group. An offer needs at least 3 probes in 3 days with the latest within 30
+hours (for video, 3 probes in 8 days with the latest within 80 hours).
 
 **Media offers** are scored on availability and output conformance, not automated
-quality. About 6 paid probes per offer per day use the cheapest settings the offer
-declares. Availability and conformance must each be at least 90%; passing media
-offers then compete on price like text offers.
+quality. About 3-4 paid probes per offer per day use the cheapest settings the offer
+declares. Availability and conformance must each be at least 90%; passing media offers then compete on price like text offers.
 
 ### Scoring (version 5): quality gates, then price
 
@@ -94,13 +93,18 @@ and routes them to the cheapest eligible offer. A reasoning-profile mismatch
 (substitution suspicion) halves an offer's share.
 
 Each offer is probed about once per `probe_interval_minutes` (default 10), and a round
-never spends more than `round_budget_usd` (default 1); offers that do not fit wait for
-the next round, oldest first. Set `models` to `"*"` to reward every model in the
+is planned within `round_budget_usd` (default 1); offers that do not fit wait for
+the next round, oldest first. The plan prices basic probes at 128 output tokens, so long
+reasoning answers can cost more: also set a spending limit on the API key. Set `models` to `"*"` to reward every model in the
 directory, or to a list of model IDs. Each model is a cohort with an equal budget; only
-cohorts with passing supply allocate rewards. Quote
-changes invalidate older evidence. Expired, paused, suspended, unapproved or
-unregistered offers and your own hotkey are excluded.
+cohorts with passing supply allocate rewards.
 
+Evidence follows the hotkey, model and price: a new application revision or a quote
+renewal at the same price keeps it, and a price change starts fresh. An offer missing
+from the directory for up to 15 minutes, for example during a miner restart or a review,
+keeps its score from earlier evidence and is not probed meanwhile. The directory does not
+say why an offer is missing, so a paused or suspended one also keeps its score that long.
+Expired, paused, suspended, unapproved or unregistered offers and your own hotkey are excluded.
 
 Evidence is kept in a private SQLite database in `state_dir`. No bearer token,
 upstream origin or customer content is written to reports. An exclusive lock
@@ -152,9 +156,9 @@ configuration. The transaction policy restricts the netuid, forbids any token sp
 and caps the fee at 0.01 TAO. Only weights are submitted: no transfers, staking,
 registration or hyperparameter changes.
 
-A `submitting` record is stored before signing. Rejections and interrupted
-submissions are recorded as `unknown` and block further attempts until you check the
-chain and reconcile the record. For commit-reveal,
+A `submitting` record is stored before signing. If a restart or lost connection interrupts
+a submission, the next round checks whether the chain recorded a newer weight update: it
+is then marked `finalized`, or `lost` after an hour, and submissions continue. For commit-reveal,
 `weight_activation=awaiting_chain_reveal` means the revealed weights have not yet
 been observed.
 
@@ -166,6 +170,11 @@ model's identity, upstream provenance, honest token usage or the absence of
 collusion. A miner may still recognize benchmark traffic; random tasks and nonces
 reduce but do not remove that risk. Do not present these scores as model
 verification.
+
+## Upgrading from 0.1
+
+Replace the code and restart. The configuration, `state_dir` and scoring version (5) are
+unchanged; the evidence database gains its new columns on the first start.
 
 ## Tests
 

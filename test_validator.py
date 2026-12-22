@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from terza_validator import (Chain, Evidence, Inconclusive, Offer, GENESIS, FAMILIES, challenge,
                              grade, score, weights, fetch, validate_config, verify_directory,
-                             parse_offers, organic, key_id)
+                             parse_offers, organic, key_id, load_offers, DIRECTORY_LIMIT, MAX_OFFERS)
 
 
 def offer(h='miner', model='model', stats=None):
@@ -178,7 +178,7 @@ class ValidatorTests(unittest.TestCase):
         class E:
             def recent(self,f,window=3600): return []
             def hard(self,s): return []
-            def media(self,subject): return [{'ok':1,'latency':5,'started':time.time()} for _ in range(3)]
+            def media(self,subject,days=None): return [{'ok':1,'latency':5,'started':time.time()} for _ in range(3)]
         result,details=weights(offers,E(),['img','vid'])
         self.assertAlmostEqual(result['b']/result['a'],2,places=6)
         self.assertAlmostEqual(result['c'],0.5)
@@ -449,4 +449,84 @@ class SubmissionTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(f.calls,1)
                 ev.db.close()
 
+    async def test_interrupted_submission_is_resolved_from_the_chain(self):
+        from terza_validator import reconcile
+        now = 1_800_000_000
+        class FakeChain:
+            netuid, block = 1, 10_000
+            def __init__(self, updated): self.updated = updated
+            async def uid(self, hotkey): return 0
+            async def query(self, item, params): return [self.updated]
+        # (submission age, on-chain update block, block checked before signing) -> status
+        for age, updated, checked, expected in ((120, 105, 100, 'finalized'), (120, 90, 100, 'submitting'),
+                                                (3700, 90, 100, 'lost'), (3700, 105, None, 'lost')):
+            with tempfile.TemporaryDirectory() as d:
+                ev = Evidence(d + '/e.sqlite')
+                ev.db.execute("INSERT INTO submissions VALUES('a',?,'submitting',?,NULL)",
+                              (now - age, json.dumps({'block_number': checked})))
+                await reconcile(FakeChain(updated), ev, 'v', now)
+                self.assertEqual(ev.db.execute('SELECT status FROM submissions').fetchone()[0], expected, (age, updated))
+                ev.db.close()
+
 if __name__=='__main__': unittest.main()
+
+class DirectoryLimitTest(unittest.TestCase):
+    def test_directory_download_allows_more_than_probe_limit(self):
+        seen = {}
+        def fake_fetch(c, method, path, headers=None, body=None, deadline=20, limit=65536):
+            seen['limit'] = limit
+            return 500, b'', 0
+        with patch('terza_validator.fetch', fake_fetch):
+            with self.assertRaises(Exception):
+                load_offers({})
+        self.assertEqual(seen['limit'], DIRECTORY_LIMIT)
+        # A full directory (MAX_OFFERS at ~650 bytes each, plus signature) must fit.
+        self.assertGreater(DIRECTORY_LIMIT, MAX_OFFERS * 2048)
+
+
+class RevisionContinuityTest(unittest.TestCase):
+    def passed(self, o, family, rnd):
+        return lambda off, p, deadline: ({'model': 'model', 'usage': {'completion_tokens': 5},
+                                          'choices': [{'finish_reason': 'stop', 'message': {'content': 'x'}}]}, 1.0)
+
+    def test_evidence_follows_quote_across_revisions(self):
+        with tempfile.TemporaryDirectory() as d:
+            e = Evidence(d + '/e.sqlite')
+            old = offer()
+            new = dataclasses.replace(old, offer_id='admitted_miner_2_3', expires=old.expires + 86400)
+            repriced = dataclasses.replace(new, offer_id='admitted_miner_3_0', output_price=3)
+            e.remember([old])
+            for i in range(3):
+                e.sample(old, 'sorting', f'r{i}', self.passed(old, 'sorting', i))
+            self.assertNotEqual(old.fingerprint, new.fingerprint)
+            self.assertEqual(len(e.recent(new.fingerprint)), 0, 'unknown revision has no evidence yet')
+            e.remember([new, repriced])
+            self.assertEqual(len(e.recent(new.fingerprint)), 3, 'a revision keeps earlier evidence')
+            self.assertIsNotNone(e.last_basic(new.fingerprint))
+            self.assertEqual(len(e.recent(repriced.fingerprint)), 0, 'a price change starts fresh')
+
+    def test_samples_from_before_upgrade_are_tagged(self):
+        with tempfile.TemporaryDirectory() as d:
+            e = Evidence(d + '/e.sqlite'); o = offer()
+            e.db.execute("INSERT INTO samples(challenge,round,fingerprint,family,started,ok,available,latency,status) VALUES('c','r',?,'sorting',?,1,1,1,'passed')",
+                         (o.fingerprint, time.time()))
+            e.db.commit()
+            e.remember([o])
+            later = dataclasses.replace(o, offer_id='admitted_miner_9_0')
+            e.remember([later])
+            self.assertEqual(len(e.recent(later.fingerprint)), 1)
+
+
+class GraceTest(unittest.TestCase):
+    def test_missing_offer_is_held_briefly(self):
+        from terza_validator import grace_offers, OFFER_GRACE_SECONDS
+        seen = {}
+        a, b = offer('a'), offer('b')
+        now = time.time()
+        self.assertEqual(grace_offers([a, b], now, seen), [])
+        held = grace_offers([a], now + 60, seen)
+        self.assertEqual([o.hotkey for o in held], ['b'])
+        self.assertIsNone(held[0].uid, 'held offers are re-bound to the chain')
+        revised = dataclasses.replace(b, offer_id='admitted_b_2_0')
+        self.assertEqual(grace_offers([a, revised], now + 120, seen), [], 'a revised offer replaces the held one')
+        self.assertEqual(grace_offers([a], now + 120 + OFFER_GRACE_SECONDS + 1, seen), [], 'grace expires')

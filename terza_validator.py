@@ -44,8 +44,15 @@ MIN_AVAILABILITY = 0.9
 # Reasoning models occasionally take 20+ seconds; a probe fails only after this deadline.
 PROBE_DEADLINE = 60
 # Reasoning models spend hidden tokens before answering; too small a limit truncates the
-# answer (finish_reason 'length') and would fail a correct model.
-BASIC_MAX_TOKENS = 1024
+# answer (finish_reason 'length') and would fail a correct model. Some spend ~1,000 tokens
+# reasoning on a basic task, so 1,024 cut them off.
+BASIC_MAX_TOKENS = 2048
+# An offer that drops out of the directory briefly (miner restart, revision review) keeps
+# its weight for this long instead of falling to zero for that round.
+OFFER_GRACE_SECONDS = 900
+# A submission interrupted by a restart or lost connection is checked against the chain's
+# LastUpdate. Past this age an extrinsic that never landed can no longer be included.
+SUBMISSION_EXPIRY_SECONDS = 3600
 MIN_ORGANIC_SUCCESS = 0.9
 PRICE_ADVANTAGE_CAP = 3.0
 # Each text offer is probed (one task per family) about once per interval, so cost grows
@@ -54,6 +61,9 @@ PRICE_ADVANTAGE_CAP = 3.0
 DEFAULT_PROBE_INTERVAL_MINUTES = 10
 DEFAULT_ROUND_BUDGET_USD = 1.0
 MAX_OFFERS = 500
+# The signed directory grows with the number of offers (about 650 bytes each); allow the
+# full MAX_OFFERS with room to spare. Probe replies keep their own, smaller limits.
+DIRECTORY_LIMIT = 2 * 1024 * 1024
 
 
 def probe_interval(c):
@@ -100,7 +110,7 @@ FAMILIES = ('arithmetic', 'sorting', 'extraction')
 # about HARD_PER_DAY per offer, graded separately from the basic quality score and
 # compared with a reference profile calibrated from a trusted source, never miners.
 HARD_FAMILIES = ('mul', 'modpow', 'count', 'reverse', 'days', 'kth', 'base7', 'chain', 'cipher')
-HARD_PER_DAY = 40
+HARD_PER_DAY = 13              # ~39 per 3-day window, comfortably above HARD_MIN_SAMPLES
 HARD_WINDOW_DAYS = 3
 HARD_MIN_SAMPLES = 20
 HARD_MAX_TOKENS = 2048
@@ -111,20 +121,22 @@ PROFILE_PENALTY = 0.5
 REFERENCE_FILE = Path(__file__).with_name('reference_profiles.json')
 # Media offers: scored on availability and conformance, not
 # on automated quality. Probes are real paid tasks using the cheapest declared settings.
-MEDIA_PROBES_PER_DAY = 6
+MEDIA_PROBES_PER_DAY = 2
 # Unit-priced offers (images, speech, transcription, video) reuse the media evidence
-# pipeline. Video probes are the expensive ones, so they run less often and stay
-# fresh for longer.
+# pipeline. Video probes are the expensive ones, so they run about every two days and
+# their evidence stays fresh and in the window for longer. Probe spacing is jittered
+# 0.5-1.5x, so freshness covers the longest gap and the window holds MEDIA_MIN_SAMPLES.
 UNIT_KINDS = ('images', 'speech', 'transcriptions', 'video')
-VIDEO_PROBES_PER_DAY = 2
-VIDEO_FRESH_HOURS = 36
+VIDEO_PROBES_PER_DAY = 0.5
+VIDEO_FRESH_HOURS = 80
+VIDEO_WINDOW_DAYS = 8
 VIDEO_PROBE_SECONDS = 5
 SPEECH_PROBE = 'Terza checks this voice once in a while. The weather is calm today.'
 IMAGE_PROMPTS = ('A red ball on a wooden table', 'A lighthouse on a calm sea at dusk', 'A paper boat on a rainy street',
                  'A cup of tea beside an open book')
 MEDIA_WINDOW_DAYS = 3
 MEDIA_MIN_SAMPLES = 3
-MEDIA_FRESH_HOURS = 12
+MEDIA_FRESH_HOURS = 30
 MEDIA_MIN_CONFORMANCE = 0.9
 MEDIA_PROBE_TIMEOUT = 2100
 MEDIA_PROBE_ORDER = ('text_to_image', 'text_to_music', 'sound_effect', 'text_to_video',
@@ -194,9 +206,15 @@ class Offer:
 
     @property
     def fingerprint(self):
-        # Offer IDs carry the admission revision; quote changes invalidate evidence.
+        # Offer IDs carry the admission revision; this identifies one offer revision.
         return digest([self.offer_id, self.hotkey, self.model, self.input_price,
                        self.output_price, self.expires])
+
+    @property
+    def quote(self):
+        # Basic-probe evidence follows the hotkey, model and price across revisions and
+        # renewals; a price change still starts fresh.
+        return digest(['quote', self.hotkey, self.model, self.input_price, self.output_price])
 
     @property
     def cost(self):
@@ -352,7 +370,7 @@ def parse_offers(data, c):
 
 
 def load_offers(c):
-    status, body, _ = fetch(c, 'GET', '/api/public/validator-directory')
+    status, body, _ = fetch(c, 'GET', '/api/public/validator-directory', limit=DIRECTORY_LIMIT)
     if status != 200:
         raise Blocked('Directory unavailable')
     return parse_offers(verify_directory(json.loads(body), c['gateway_public_keys'], c), c)
@@ -605,20 +623,38 @@ class Evidence:
         ''')
         columns = {r[1] for r in self.db.execute('PRAGMA table_info(samples)')}
         for name, ddl in (('tier', "TEXT NOT NULL DEFAULT 'basic'"), ('subject', 'TEXT'),
-                          ('completion', 'INTEGER'), ('reasoning', 'INTEGER'), ('task', 'TEXT')):
+                          ('completion', 'INTEGER'), ('reasoning', 'INTEGER'), ('task', 'TEXT'),
+                          ('quote', 'TEXT')):
             if name not in columns:
                 self.db.execute(f'ALTER TABLE samples ADD COLUMN {name} {ddl}')
         self.db.execute('CREATE INDEX IF NOT EXISTS samples_subject ON samples(subject, tier, started)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS samples_fingerprint ON samples(fingerprint, tier, started)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS samples_quote ON samples(quote, tier, started)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS offer_quotes (fingerprint TEXT PRIMARY KEY, quote TEXT NOT NULL)')
         self.db.commit()
+
+    def remember(self, offers):
+        """Links each text offer revision to its quote and tags its earlier samples."""
+        with self.lock:
+            for o in offers:
+                if o.kind != 'text':
+                    continue
+                self.db.execute('INSERT OR IGNORE INTO offer_quotes VALUES(?,?)', (o.fingerprint, o.quote))
+                self.db.execute('UPDATE samples SET quote=? WHERE fingerprint=? AND quote IS NULL', (o.quote, o.fingerprint))
+            self.db.commit()
+
+    def _quote(self, fingerprint):
+        row = self.db.execute('SELECT quote FROM offer_quotes WHERE fingerprint=?', (fingerprint,)).fetchone()
+        return row[0] if row else None
 
     def sample(self, offer, family, round_id, send):
         prompt, expected = challenge(family)
         hard = family in HARD_FAMILIES
         ident = digest([offer.fingerprint, prompt])
         with self.lock:
-            self.db.execute('INSERT INTO samples(challenge,round,fingerprint,family,started,tier,subject) VALUES(?,?,?,?,?,?,?)',
+            self.db.execute('INSERT INTO samples(challenge,round,fingerprint,family,started,tier,subject,quote) VALUES(?,?,?,?,?,?,?,?)',
                             (ident, round_id, offer.fingerprint, family, time.time(),
-                             'hard' if hard else 'basic', offer.subject))
+                             'hard' if hard else 'basic', offer.subject, offer.quote))
             self.db.commit()  # crashes are failures, never missing successes
         payload = {'model': offer.model, 'messages': [{'role': 'user', 'content': prompt}], 'temperature': 0,
                    'max_tokens': min(offer.max_output, HARD_MAX_TOKENS if hard else BASIC_MAX_TOKENS), 'stream': False}
@@ -651,13 +687,15 @@ class Evidence:
         self.db.commit()
 
     def recent(self, fingerprint, window=3600):
+        """Basic samples of this offer revision and of earlier revisions with the same quote."""
         return [dict(r) for r in self.db.execute(
-            "SELECT * FROM samples WHERE fingerprint=? AND started>? AND status<>'inconclusive' AND tier='basic' ORDER BY started DESC LIMIT 90",
-            (fingerprint, time.time() - window))]
+            "SELECT * FROM samples WHERE (fingerprint=? OR quote=?) AND started>? AND status<>'inconclusive' AND tier='basic' ORDER BY started DESC LIMIT 90",
+            (fingerprint, self._quote(fingerprint), time.time() - window))]
 
     def last_basic(self, fingerprint):
-        """Start time of the latest basic probe for an offer, or None."""
-        row = self.db.execute("SELECT max(started) FROM samples WHERE fingerprint=? AND tier='basic'", (fingerprint,)).fetchone()
+        """Start time of the latest basic probe for an offer (or its quote), or None."""
+        row = self.db.execute("SELECT max(started) FROM samples WHERE (fingerprint=? OR quote=?) AND tier='basic'",
+                              (fingerprint, self._quote(fingerprint))).fetchone()
         return row[0] if row else None
 
     def hard(self, subject):
@@ -717,10 +755,10 @@ class Evidence:
             elif now - r['started'] > MEDIA_PROBE_TIMEOUT:
                 self._finish(r['challenge'], 0, 0, 20, 'timeout')
 
-    def media(self, subject):
+    def media(self, subject, days=MEDIA_WINDOW_DAYS):
         return [dict(r) for r in self.db.execute(
             "SELECT * FROM samples WHERE subject=? AND tier='media' AND started>? AND status NOT IN ('pending','inconclusive')",
-            (subject, time.time() - MEDIA_WINDOW_DAYS * 86400))]
+            (subject, time.time() - days * 86400))]
 
     def unit_sample(self, offer, round_id, run):
         """Records a synchronous unit probe (image, speech, transcription) as media evidence."""
@@ -860,8 +898,9 @@ def weights(offers, evidence, models, profiles=None, window=3600, fresh=300):
             continue
         factor, observed = organic(o.stats)
         if o.kind != 'text':
-            value, metrics = media_score(evidence.media(o.subject), o.stats,
-                                         VIDEO_FRESH_HOURS if o.kind == 'video' else MEDIA_FRESH_HOURS)
+            video = o.kind == 'video'
+            value, metrics = media_score(evidence.media(o.subject, VIDEO_WINDOW_DAYS if video else MEDIA_WINDOW_DAYS),
+                                         o.stats, VIDEO_FRESH_HOURS if video else MEDIA_FRESH_HOURS)
             cap_factor, cap_metrics = 1., {}
         else:
             value, metrics = score(evidence.recent(o.fingerprint, window), fresh)
@@ -982,6 +1021,57 @@ class Chain:
         return mapped
 
 
+async def reconcile(chain, ev, hotkey, now=None):
+    """Resolves an interrupted submission from the chain, so it cannot block later rounds.
+
+    Each report names the block it was checked at just before signing: a later update of this
+    validator's weights is that submission. Sending weights again is harmless, as a new
+    submission only replaces the old one.
+    """
+    now = time.time() if now is None else now
+    for row in ev.db.execute("SELECT id, created, report FROM submissions WHERE status IN ('submitting','unknown')").fetchall():
+        own = await chain.uid(hotkey)
+        last = await chain.query('LastUpdate', [chain.netuid])
+        updated = int(last[own]) if own is not None and own < len(last) else 0
+        checked = json.loads(row['report']).get('block_number')
+        if checked is not None and updated > checked:
+            status, receipt = 'finalized', {'reconciled_from': 'chain LastUpdate', 'block': updated}
+        elif now - row['created'] > SUBMISSION_EXPIRY_SECONDS:
+            status, receipt = 'lost', {'reconciled_from': 'chain LastUpdate', 'error': 'not_confirmed'}
+        else:
+            continue
+        ev.db.execute('UPDATE submissions SET status=?,receipt=? WHERE id=?', (status, json.dumps(receipt), row['id']))
+        ev.db.commit()
+
+
+_LAST_SEEN = {}
+
+
+def grace_offers(listed, now=None, seen=_LAST_SEEN):
+    """Remembers listed offers and returns recently seen ones now missing from the directory.
+
+    A miner restart or revision review takes its offers out of the directory for a few
+    minutes; without this the miner would get zero weight if a submission fell in that gap.
+    """
+    now = time.time() if now is None else now
+    present = {(o.hotkey, o.model) for o in listed}
+    for o in listed:
+        seen[(o.hotkey, o.model)] = (o, now)
+    held = []
+    for key, (o, at) in list(seen.items()):
+        if now - at > OFFER_GRACE_SECONDS or o.expires <= now:
+            del seen[key]
+        elif key not in present:
+            held.append(dataclasses.replace(o, uid=None))
+    return held
+
+
+def eligible(c):
+    """Fingerprints listed now, or missing for less than the grace period."""
+    listed = load_offers(c)
+    return {o.fingerprint for o in listed + grace_offers(listed)}
+
+
 async def run(c, ev, submit=False):
     import bittensor as bt
     from bittensor.wallet import Wallet
@@ -990,15 +1080,23 @@ async def run(c, ev, submit=False):
     async with bt.Subtensor(network=endpoint, policy=policy, fallback_endpoints=[], archive_endpoints=[]) as client:
         chain = Chain(client, c['netuid'], genesis)
         await chain.snapshot()
-        offers = await chain.bind(load_offers(c))
+        if submit:
+            await reconcile(chain, ev, c['validator_hotkey'])
+        listed = load_offers(c)
+        held = grace_offers(listed)
+        offers = await chain.bind(listed + held)
         if not offers:
             raise Blocked('No registered, approved benchmark supply')
         # Exclude validator's own hotkey before sampling and model allocation.
         offers = [o for o in offers if o.hotkey != c['validator_hotkey']]
+        ev.remember(offers)
+        # Held offers are scored from earlier evidence but never probed.
+        grace = {o.fingerprint for o in held}
         round_id = secrets.token_hex(16)
         await asyncio.to_thread(ev.media_finalize, lambda task: media_status(c, task))
-        text = [o for o in offers if o.kind == 'text']
-        media = [o for o in offers if o.kind != 'text' and ev.media_due(o.subject, per_day=probes_per_day(o))]
+        text = [o for o in offers if o.kind == 'text' and o.fingerprint not in grace]
+        media = [o for o in offers if o.kind != 'text' and o.fingerprint not in grace
+                 and ev.media_due(o.subject, per_day=probes_per_day(o))]
         # Offers due for a basic probe, the longest-unprobed first, within the round budget.
         interval = probe_interval(c)
         jitter = secrets.SystemRandom()
@@ -1038,7 +1136,7 @@ async def run(c, ev, submit=False):
                     if o.expires > time.time():
                         await asyncio.to_thread(ev.sample, o, family, round_id, send)
         await asyncio.gather(*(evaluate(o) for o in probed))
-        current = {o.fingerprint for o in load_offers(c)}
+        current = eligible(c)
         offers = [o for o in offers if o.fingerprint in current]
         scores, metrics = weights(offers, ev, cohorts(c, offers), window=evidence_window(c), fresh=freshness(c))
         report = {'network': c['network'], 'netuid': c['netuid'], 'version': VERSION,
@@ -1062,7 +1160,7 @@ async def run(c, ev, submit=False):
         if not plan.ok:
             raise Blocked('SDK transaction policy rejected weight submission')
         # Reject admission changes, expiry or evidence aging during SDK preview.
-        fresh = {o.fingerprint for o in load_offers(c)}
+        fresh = eligible(c)
         if any(o.fingerprint not in fresh for o in offers):
             raise Blocked('Supply changed during preview; reevaluate')
         current_scores, _ = weights(offers, ev, cohorts(c, offers), window=evidence_window(c), fresh=freshness(c))
@@ -1073,7 +1171,7 @@ async def run(c, ev, submit=False):
         if ev.db.execute("SELECT 1 FROM submissions WHERE status IN ('submitting','unknown')").fetchone():
             raise Blocked('Unresolved submission; inspect chain before retrying')
         ident = digest([c['netuid'], chain.block_hash, scores])
-        report['status'] = 'submitting'
+        report['status'], report['block_number'] = 'submitting', chain.block
         ev.db.execute('INSERT INTO submissions VALUES(?,?,?,?,NULL)',
                       (ident, time.time(), 'submitting', json.dumps(report)))
         ev.db.commit()
